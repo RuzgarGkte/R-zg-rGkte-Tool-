@@ -32,17 +32,24 @@ jobs:
           java-version: '17'
 
       - name: Android SDK kur
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
 
-      - name: Android lisanslarını kabul et
+      - name: Android SDK lisanslarını kabul et
         run: yes | sdkmanager --licenses || true
 
-      - name: Android SDK paketlerini yükle
+      - name: Gerekli Android paketlerini yükle
         run: |
+          set -e
           sdkmanager --install \
             "platform-tools" \
+            "platforms;android-34" \
             "platforms;android-35" \
-            "build-tools;35.0.0"
+            "platforms;android-36" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0"
 
       - name: Kaynak ZIP dosyasını bul
         id: source
@@ -65,7 +72,7 @@ jobs:
 
           if [ -z "$ZIP" ]; then
             mapfile -t ZIPS < <(
-              find . -maxdepth 2 -type f -iname '*.zip' \
+              find . -maxdepth 3 -type f -iname '*.zip' \
                 ! -path './.git/*' | sort
             )
 
@@ -79,16 +86,17 @@ jobs:
           fi
 
           echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
-          echo "Bulunan kaynak: $ZIP"
+          echo "Kaynak ZIP: $ZIP"
 
-      - name: ZIP kontrol ve çıkartma
+      - name: ZIP dosyasını kontrol et ve çıkart
+        shell: bash
         run: |
           set -euo pipefail
           unzip -t "${{ steps.source.outputs.zip }}"
           mkdir -p extracted
           unzip -oq "${{ steps.source.outputs.zip }}" -d extracted
 
-      - name: Android projesini bul
+      - name: Android proje klasörünü bul
         id: project
         shell: bash
         run: |
@@ -99,8 +107,8 @@ jobs:
             -not -path '*/.gradle/*' -print -quit)
 
           if [ -z "$SETTINGS" ]; then
-            echo "settings.gradle bulunamadi."
-            find extracted -maxdepth 5 -type f | head -100
+            echo "Gradle settings dosyasi bulunamadi."
+            find extracted -maxdepth 6 -type f | head -100
             exit 1
           fi
 
@@ -118,7 +126,7 @@ jobs:
           fi
 
           echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Proje: $PROJECT_DIR"
+          echo "Android proje klasoru: $PROJECT_DIR"
 
       - name: Bilinen Java simge hatasını düzelt
         shell: bash
@@ -131,51 +139,30 @@ jobs:
               "$FILE"
           done < <(find extracted -name ReminderReceiver.java -type f)
 
-      - name: Gradle sürümünü hazırla
-        id: gradle
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          PROJECT="${{ steps.project.outputs.dir }}"
-
-          if [ -f "$PROJECT/gradlew" ] && \
-             [ -f "$PROJECT/gradle/wrapper/gradle-wrapper.properties" ]; then
-            chmod +x "$PROJECT/gradlew"
-            echo "wrapper=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "wrapper=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Gradle 8.10.2 kur
-        if: steps.gradle.outputs.wrapper == 'false'
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
 
-      - name: APK derle
+      - name: Gradle ve Java sürümlerini kontrol et
+        run: |
+          java -version
+          gradle --version
+
+      - name: Android APK derle
         shell: bash
         run: |
           set -euo pipefail
 
           PROJECT="${{ steps.project.outputs.dir }}"
 
-          if [ "${{ steps.gradle.outputs.wrapper }}" = "true" ]; then
-            "$PROJECT/gradlew" \
-              -p "$PROJECT" \
-              :app:assembleDebug \
-              --no-daemon \
-              --stacktrace \
-              --console=plain
-          else
-            gradle -p "$PROJECT" \
-              :app:assembleDebug \
-              --no-daemon \
-              --stacktrace \
-              --console=plain
-          fi
+          gradle -p "$PROJECT" \
+            :app:assembleDebug \
+            --no-daemon \
+            --stacktrace \
+            --console=plain
 
-      - name: APK dosyasını doğrula
+      - name: APK dosyasını bul ve doğrula
         id: apk
         shell: bash
         run: |
@@ -184,18 +171,25 @@ jobs:
           PROJECT="${{ steps.project.outputs.dir }}"
 
           APK=$(find "$PROJECT" \
+            -type f \
             -path '*/build/outputs/apk/debug/*.apk' \
-            -type f -print -quit)
+            -print -quit)
 
-          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
-            echo "Gecerli APK bulunamadi."
+          if [ -z "$APK" ]; then
+            echo "APK dosyasi olusmadi."
+            exit 1
+          fi
+
+          if [ ! -s "$APK" ]; then
+            echo "APK dosyasi bos."
             exit 1
           fi
 
           echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "Olusan APK:"
           ls -lh "$APK"
 
-      - name: APK dosyasını yükle
+      - name: APK dosyasını GitHub'a yükle
         uses: actions/upload-artifact@v4
         with:
           name: RuzgarBot-debug-apk
