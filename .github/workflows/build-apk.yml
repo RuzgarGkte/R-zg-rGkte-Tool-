@@ -1,0 +1,225 @@
+
+name: RuzgarBot Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ruzgarbot-android-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: RuzgarBot APK Derleme
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Kaynak kodunu indir
+        uses: actions/checkout@v4
+
+      - name: Java 17 kur
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Android SDK kur
+        uses: android-actions/setup-android@v3
+
+      - name: Android SDK paketlerini yükle
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "platforms;android-36" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "build-tools;36.0.0"
+
+          yes | sdkmanager --licenses || true
+
+      - name: Android kaynak ZIP dosyasını bul
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP=""
+
+          for name in \
+            "RuzgarBot_Android_Proje_Duzgun_Yapilandirma1.zip" \
+            "RuzgarBot_Android_v6.2_GitHub.zip" \
+            "RuzgarBot_Guncellenmis_Kaynak_v11.zip"
+          do
+            if [ -f "$name" ]; then
+              ZIP="$name"
+              break
+            fi
+          done
+
+          if [ -z "$ZIP" ]; then
+            mapfile -t ZIPS < <(
+              find . -maxdepth 2 -type f -iname '*.zip' \
+                ! -path './.git/*' | sort
+            )
+
+            if [ "${#ZIPS[@]}" -eq 1 ]; then
+              ZIP="${ZIPS[0]}"
+            else
+              echo "Kaynak ZIP bulunamadi veya birden fazla ZIP var."
+              find . -maxdepth 2 -type f -iname '*.zip'
+              exit 1
+            fi
+          fi
+
+          echo "Kaynak: $ZIP"
+          echo "zip=$ZIP" >> "$GITHUB_OUTPUT"
+
+      - name: ZIP dosyasını kontrol et ve çıkart
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unzip -t "${{ steps.source.outputs.zip }}"
+          mkdir -p extracted
+          unzip -oq "${{ steps.source.outputs.zip }}" -d extracted
+
+      - name: Android proje klasörünü bul
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SETTINGS=$(find extracted -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -not -path '*/.gradle/*' -print -quit)
+
+          if [ -z "$SETTINGS" ]; then
+            echo "settings.gradle bulunamadi."
+            find extracted -maxdepth 5 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$SETTINGS")"
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && \
+             [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "app modulu bulunamadi."
+            find "$PROJECT_DIR" -maxdepth 4 -type f
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/app/src/main/AndroidManifest.xml" ]; then
+            echo "AndroidManifest.xml bulunamadi."
+            exit 1
+          fi
+
+          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Android proje klasoru: $PROJECT_DIR"
+
+      - name: Bilinen Java kaynak hatasını düzelt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r FILE; do
+            if grep -q 'android.R.drawable.ic_menu_recent' "$FILE"; then
+              sed -i \
+                's/android\.R\.drawable\.ic_menu_recent/android.R.drawable.ic_menu_recent_history/g' \
+                "$FILE"
+            fi
+          done < <(find extracted -name ReminderReceiver.java -type f)
+
+          echo "Kaynak kontrolü tamamlandı."
+
+      - name: Gradle sürümünü hazırla
+        id: gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="${{ steps.project.outputs.dir }}"
+
+          WRAPPER=$(find "$PROJECT" -maxdepth 1 \
+            -name gradlew -type f -print -quit)
+
+          if [ -n "$WRAPPER" ]; then
+            chmod +x "$WRAPPER"
+            echo "use_wrapper=true" >> "$GITHUB_OUTPUT"
+            echo "Gradle Wrapper kullanılacak."
+          else
+            echo "use_wrapper=false" >> "$GITHUB_OUTPUT"
+            echo "Gradle 8.10.2 kullanılacak."
+          fi
+
+      - name: Gradle 8.10.2 kur
+        if: steps.gradle.outputs.use_wrapper == 'false'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Android APK derle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="${{ steps.project.outputs.dir }}"
+
+          if [ "${{ steps.gradle.outputs.use_wrapper }}" = "true" ]; then
+            "$PROJECT/gradlew" \
+              -p "$PROJECT" \
+              :app:assembleDebug \
+              --no-daemon \
+              --stacktrace \
+              --console=plain
+          else
+            gradle \
+              -p "$PROJECT" \
+              :app:assembleDebug \
+              --no-daemon \
+              --stacktrace \
+              --console=plain
+          fi
+
+      - name: APK dosyasını doğrula
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="${{ steps.project.outputs.dir }}"
+
+          APK=$(find "$PROJECT/app/build/outputs/apk" \
+            -type f -name '*.apk' \
+            -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "APK dosyasi olusmadi."
+            exit 1
+          fi
+
+          if [ ! -s "$APK" ]; then
+            echo "APK dosyasi bos."
+            exit 1
+          fi
+
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$APK"
+
+      - name: APK dosyasını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: RuzgarBot-debug-apk
+          path: ${{ steps.apk.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 14
